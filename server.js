@@ -9,6 +9,7 @@ const multer = require('multer');
 const path = require('path');
 const fs = require('fs');
 const crypto = require('crypto');
+const bcrypt = require('bcryptjs');
 require('dotenv').config();
 
 const app = express();
@@ -16,13 +17,30 @@ app.use(cors());
 app.use(express.json({ limit: '10mb' }));
 
 // ---- База данных ----
+// DB_NAME/DB_USER/DB_PASS обязательны — берутся из .env, без дефолтов
+if (!process.env.DB_PASS) {
+  console.error('DB_PASS не задан в .env — сервер остановлен');
+  process.exit(1);
+}
 const pool = new Pool({
-  host: 'localhost',
+  host: process.env.DB_HOST || 'localhost',
   database: process.env.DB_NAME || 'stroyhous',
   user: process.env.DB_USER || 'shopuser',
-  password: process.env.DB_PASS || 'shop_db_pass_2026',
+  password: process.env.DB_PASS,
   port: 5432
 });
+
+// ---- Авторизация админки ----
+// ADMIN_KEY задаётся в .env сервера; админ-панель шлёт его в заголовке x-admin-key
+const ADMIN_KEY = process.env.ADMIN_KEY;
+if (!ADMIN_KEY) {
+  console.error('ADMIN_KEY не задан в .env — сервер остановлен');
+  process.exit(1);
+}
+function requireAdmin(req, res, next) {
+  if (req.get('x-admin-key') !== ADMIN_KEY) return res.status(401).json({ error: 'unauthorized' });
+  next();
+}
 
 // ---- Папка для фото ----
 const UPLOAD_DIR = '/var/www/stroyhous/uploads';
@@ -59,7 +77,7 @@ app.get('/api/products', async (req, res) => {
   } catch (e) { console.error(e); res.status(500).json({ error: 'db' }); }
 });
 
-app.post('/api/products', async (req, res) => {
+app.post('/api/products', requireAdmin, async (req, res) => {
   try {
     const { name, categories, description, images, price, weight, in_stock } = req.body;
     const r = await pool.query(
@@ -71,7 +89,7 @@ app.post('/api/products', async (req, res) => {
   } catch (e) { console.error(e); res.status(500).json({ error: 'db' }); }
 });
 
-app.put('/api/products/:id', async (req, res) => {
+app.put('/api/products/:id', requireAdmin, async (req, res) => {
   try {
     const { name, categories, description, images, price, weight, in_stock } = req.body;
     const r = await pool.query(
@@ -83,7 +101,7 @@ app.put('/api/products/:id', async (req, res) => {
   } catch (e) { console.error(e); res.status(500).json({ error: 'db' }); }
 });
 
-app.delete('/api/products/:id', async (req, res) => {
+app.delete('/api/products/:id', requireAdmin, async (req, res) => {
   try {
     await pool.query('DELETE FROM products WHERE id=$1', [req.params.id]);
     res.json({ ok: true });
@@ -94,7 +112,7 @@ app.delete('/api/products/:id', async (req, res) => {
 //                      ЗАГРУЗКА ФОТО
 // =========================================================
 // принимает фото, сохраняет на диск, возвращает ссылку
-app.post('/api/upload', upload.single('photo'), (req, res) => {
+app.post('/api/upload', requireAdmin, upload.single('photo'), (req, res) => {
   if (!req.file) return res.status(400).json({ error: 'нет файла' });
   // ссылка на фото — через домен сервера
   const url = '/uploads/' + req.file.filename;
@@ -111,7 +129,7 @@ app.get('/api/categories', async (req, res) => {
   } catch (e) { console.error(e); res.status(500).json({ error: 'db' }); }
 });
 
-app.put('/api/categories', async (req, res) => {
+app.put('/api/categories', requireAdmin, async (req, res) => {
   try {
     const { list } = req.body;
     await pool.query(
@@ -128,6 +146,10 @@ app.put('/api/categories', async (req, res) => {
 // =========================================================
 app.get('/api/orders', async (req, res) => {
   try {
+    // без телефона отдаём заказы ВСЕХ клиентов — это только для админки
+    if (!req.query.phone && req.get('x-admin-key') !== ADMIN_KEY) {
+      return res.status(401).json({ error: 'unauthorized' });
+    }
     let q = 'SELECT * FROM orders';
     let params = [];
     if (req.query.phone) { q += ' WHERE phone=$1'; params.push(req.query.phone); }
@@ -150,7 +172,7 @@ app.post('/api/orders', async (req, res) => {
 });
 
 // обновление заказа (статус, оплата, состав)
-app.put('/api/orders/:id', async (req, res) => {
+app.put('/api/orders/:id', requireAdmin, async (req, res) => {
   try {
     const fields = req.body;
     const allowed = ['status', 'status_order', 'paid', 'paid_cash', 'items', 'total', 'delivery_cost', 'pay_type'];
@@ -223,7 +245,7 @@ app.post('/api/register', async (req, res) => {
     const phone = (req.body.phone || '').replace(/\D/g, '');
     const { name, password } = req.body;
     if (!phone || !password) return res.status(400).json({ error: 'Заполните поля' });
-    const hash = crypto.createHash('sha256').update(password).digest('hex');
+    const hash = await bcrypt.hash(password, 10);
     await pool.query(
       `INSERT INTO users (phone, name, password) VALUES ($1,$2,$3)
        ON CONFLICT (phone) DO UPDATE SET name=$2, password=$3`,
@@ -238,10 +260,10 @@ app.post('/api/login', async (req, res) => {
   try {
     const phone = (req.body.phone || '').replace(/\D/g, '');
     const { password } = req.body;
-    const hash = crypto.createHash('sha256').update(password || '').digest('hex');
     const r = await pool.query('SELECT phone, name, password FROM users WHERE phone=$1', [phone]);
     if (!r.rows.length) return res.status(404).json({ error: 'Номер не зарегистрирован' });
-    if (r.rows[0].password !== hash) return res.status(401).json({ error: 'Неверный пароль' });
+    const ok = await bcrypt.compare(password || '', r.rows[0].password);
+    if (!ok) return res.status(401).json({ error: 'Неверный пароль' });
     res.json({ ok: true, user: { phone: r.rows[0].phone, name: r.rows[0].name } });
   } catch (e) { console.error(e); res.status(500).json({ error: 'server' }); }
 });
@@ -288,7 +310,7 @@ app.post('/api/reset-password', async (req, res) => {
     // проверяем что номер зарегистрирован
     const u = await pool.query('SELECT phone FROM users WHERE phone=$1', [phone]);
     if (!u.rows.length) return res.status(404).json({ error: 'Номер не зарегистрирован' });
-    const hash = crypto.createHash('sha256').update(password).digest('hex');
+    const hash = await bcrypt.hash(password, 10);
     await pool.query('UPDATE users SET password=$1 WHERE phone=$2', [hash, phone]);
     res.json({ ok: true });
   } catch (e) { console.error(e); res.status(500).json({ error: 'server' }); }
@@ -403,7 +425,7 @@ app.post('/api/messages', async (req, res) => {
   } catch (e) { console.error(e); res.status(500).json({ error: 'server' }); }
 });
 
-app.get('/api/chats', async (req, res) => {
+app.get('/api/chats', requireAdmin, async (req, res) => {
   try {
     const r = await pool.query(`
       SELECT DISTINCT ON (phone) phone, client_name, text, image, sender, created_at
