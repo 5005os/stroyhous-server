@@ -194,52 +194,11 @@ app.put('/api/orders/:id', requireAdmin, async (req, res) => {
 });
 
 // =========================================================
-//                  ПОЛЬЗОВАТЕЛИ + SMS
+//                      ПОЛЬЗОВАТЕЛИ
 // =========================================================
-// временное хранилище кодов (телефон -> {code, expires})
-const smsCodes = {};
-
-function genCode() { return Math.floor(1000 + Math.random() * 9000).toString(); }
-
-// отправка SMS через SMS.ru (ключ из .env — секретный!)
-async function sendSms(phone, text) {
-  const apiId = process.env.SMSRU_KEY;
-  if (!apiId) { console.error('Нет SMSRU_KEY'); return false; }
-  const url = `https://sms.ru/sms/send?api_id=${apiId}&to=${phone}&msg=${encodeURIComponent(text)}&json=1`;
-  try {
-    const resp = await fetch(url);
-    const data = await resp.json();
-    return data.status === 'OK';
-  } catch (e) { console.error('SMS error', e); return false; }
-}
-
-// запрос кода (регистрация/вход)
-app.post('/api/send-code', async (req, res) => {
-  try {
-    const phone = (req.body.phone || '').replace(/\D/g, '');
-    if (phone.length < 10) return res.status(400).json({ error: 'Неверный номер' });
-    const code = genCode();
-    smsCodes[phone] = { code, expires: Date.now() + 5 * 60 * 1000 };
-    const ok = await sendSms(phone, `Код для входа в StroyHous: ${code}`);
-    if (!ok) return res.status(500).json({ error: 'Не удалось отправить SMS' });
-    res.json({ ok: true });
-  } catch (e) { console.error(e); res.status(500).json({ error: 'server' }); }
-});
-
-// проверка кода
-app.post('/api/verify-code', async (req, res) => {
-  try {
-    const phone = (req.body.phone || '').replace(/\D/g, '');
-    const code = (req.body.code || '').trim();
-    const rec = smsCodes[phone];
-    if (!rec || rec.expires < Date.now()) return res.status(400).json({ error: 'Код истёк' });
-    if (rec.code !== code) return res.status(400).json({ error: 'Неверный код' });
-    delete smsCodes[phone];
-    res.json({ ok: true });
-  } catch (e) { console.error(e); res.status(500).json({ error: 'server' }); }
-});
-
-// регистрация с паролем (после проверки кода)
+// регистрация по телефону+паролю (без SMS-подтверждения)
+// повторная регистрация на тот же номер перезаписывает пароль —
+// это и есть способ восстановить доступ, если пароль забыт
 app.post('/api/register', async (req, res) => {
   try {
     const phone = (req.body.phone || '').replace(/\D/g, '');
@@ -287,36 +246,6 @@ app.put('/api/user/:phone', async (req, res) => {
   } catch (e) { console.error(e); res.status(500).json({ error: 'server' }); }
 });
 
-// сброс пароля: запрос кода (забыл пароль)
-app.post('/api/reset-request', async (req, res) => {
-  try {
-    const phone = (req.body.phone || '').replace(/\D/g, '');
-    const r = await pool.query('SELECT phone FROM users WHERE phone=$1', [phone]);
-    if (!r.rows.length) return res.status(404).json({ error: 'Номер не зарегистрирован' });
-    const code = genCode();
-    smsCodes[phone] = { code, expires: Date.now() + 5 * 60 * 1000 };
-    const ok = await sendSms(phone, `Код для сброса пароля StroyHous: ${code}`);
-    if (!ok) return res.status(500).json({ error: 'Не удалось отправить SMS' });
-    res.json({ ok: true });
-  } catch (e) { console.error(e); res.status(500).json({ error: 'server' }); }
-});
-
-// сброс пароля: установка нового (после кода)
-app.post('/api/reset-password', async (req, res) => {
-  try {
-    const phone = (req.body.phone || '').replace(/\D/g, '');
-    const { password } = req.body;
-    if (!password) return res.status(400).json({ error: 'Нет пароля' });
-    // проверяем что номер зарегистрирован
-    const u = await pool.query('SELECT phone FROM users WHERE phone=$1', [phone]);
-    if (!u.rows.length) return res.status(404).json({ error: 'Номер не зарегистрирован' });
-    const hash = await bcrypt.hash(password, 10);
-    await pool.query('UPDATE users SET password=$1 WHERE phone=$2', [hash, phone]);
-    res.json({ ok: true });
-  } catch (e) { console.error(e); res.status(500).json({ error: 'server' }); }
-});
-
-// ---- старт ----
 // =========================================================
 //                      ОПЛАТА ЮKASSA
 // =========================================================
