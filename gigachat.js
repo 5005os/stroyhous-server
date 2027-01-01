@@ -141,6 +141,24 @@ function createGigaChat(opt) {
   const state = { model: '', lastError: '', lastErrorAt: 0, lastOkAt: 0 };
   const fail = e => { state.lastError = e.message; state.lastErrorAt = Date.now(); return e; };
 
+  // у физлиц Сбер отвечает на запросы по одному («в одном потоке»): остальные чаты ждут
+  // своей очереди здесь, а не получают отказ. Платный доступ — GIGACHAT_CONCURRENCY=2…16.
+  const slots = Math.max(1, Math.min(16, Number(opt.concurrency || env.GIGACHAT_CONCURRENCY) || 1));
+  const queueWait = Number(opt.queueWaitMs) || 90000;
+  let busy = 0;
+  const queue = [];
+  function takeSlot() {
+    if (busy < slots) { busy++; return Promise.resolve(); }
+    return new Promise((resolve, reject) => {
+      const w = { resolve, timer: setTimeout(() => {
+        const i = queue.indexOf(w); if (i >= 0) queue.splice(i, 1);
+        reject(new GigaError('ИИ-помощник занят другими чатами — попробуйте чуть позже', 429, 'busy'));
+      }, queueWait) };
+      queue.push(w);
+    });
+  }
+  function freeSlot() { const w = queue.shift(); if (w) { clearTimeout(w.timer); w.resolve(); } else busy--; }
+
   async function getToken(force) {
     if (!cfg.key) throw new GigaError('GigaChat не подключён: нет ключа', 0, 'nokey');
     if (!caOk) throw fail(new GigaError('повреждён сертификат Минцифры в gigachat.js — обновите сервер', 0, 'ca'));
@@ -174,6 +192,8 @@ function createGigaChat(opt) {
     let r = null, renewed = false;
     for (let attempt = 0; attempt < 3; attempt++) {
       const t = await getToken(false);
+      await takeSlot();
+      let netErr = null;
       try {
         r = await request(cfg.baseUrl + path, {
           method,
@@ -181,9 +201,11 @@ function createGigaChat(opt) {
           body: body ? JSON.stringify(body) : null,
           timeoutMs
         });
-      } catch (e) {
+      } catch (e) { netErr = e; }
+      finally { freeSlot(); }
+      if (netErr) {
         if (attempt === 0) { await sleep(1500); continue; }
-        throw fail(e instanceof GigaError ? e : new GigaError(e.message, 0, 'net'));
+        throw fail(netErr instanceof GigaError ? netErr : new GigaError(netErr.message, 0, 'net'));
       }
       if (r.status === 401 && !renewed) { renewed = true; token = ''; continue; }   // токен устарел — берём новый
       if ((r.status === 429 || r.status >= 500) && attempt < 2) { await sleep(attempt ? 4000 : 1500); continue; }
@@ -220,7 +242,7 @@ function createGigaChat(opt) {
   return {
     configured: () => !!cfg.key,
     chat, listModels, getToken, state,
-    info: () => ({ scope: cfg.scope, models: cfg.models.slice() })
+    info: () => ({ scope: cfg.scope, models: cfg.models.slice(), slots, waiting: queue.length })
   };
 }
 
