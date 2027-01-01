@@ -8,7 +8,7 @@ SELF="$D/${0:t}"
 S="$D/код/stroyhous-server"
 REF="${REF:-main}"
 RAW="${RAW:-https://raw.githubusercontent.com/5005os}"
-FILES=(server.js tgbot.js catalog-core.js package.json)
+FILES=(server.js tgbot.js catalog-core.js gigachat.js ai.js package.json)
 [ -x /opt/homebrew/bin/brew ] && eval "$(/opt/homebrew/bin/brew shellenv)"
 [ -x /usr/local/bin/brew ] && eval "$(/usr/local/bin/brew shellenv)"
 bye() { echo "$1"; [ -z "$NO_WAIT" ] && { echo "Нажмите Enter, чтобы закрыть"; read; }; exit ${2:-1}; }
@@ -22,7 +22,7 @@ for f in $FILES; do
   curl -fsSL --retry 2 -m 60 "$RAW/stroyhous-server/$REF/$f" -o "$T/$f" \
     || { rm -rf "$T"; bye "✖ Не скачался $f. Проверьте интернет и запустите ещё раз. Сервер не тронут"; }
 done
-for f in server.js tgbot.js catalog-core.js; do
+for f in server.js tgbot.js catalog-core.js gigachat.js ai.js; do
   node --check "$T/$f" 2>/dev/null || { rm -rf "$T"; bye "✖ Файл $f скачался с ошибкой. Сервер не тронут"; }
 done
 
@@ -65,6 +65,13 @@ if run; then
   N=$(curl -s -m 20 "localhost:$P/api/catalog" | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{try{console.log(JSON.parse(s).length)}catch(e){console.log("?")}})')
   echo "Товаров в каталоге: $N"
   grep -a "Telegram" "$D/логи/server.log" | tail -1
+  grep -a "ИИ-помощник" "$D/логи/server.log" | tail -1
+  # «Настроить ИИ» — подключение ИИ-помощника в чате (ключ GigaChat)
+  if curl -fsSL -m 60 "$RAW/stroyhous-server/$REF/setup-ai.command" -o "$D/Настроить ИИ.command.new" 2>/dev/null \
+     && head -1 "$D/Настроить ИИ.command.new" | grep -q '^#!/bin/zsh' && zsh -n "$D/Настроить ИИ.command.new" 2>/dev/null; then
+    chmod +x "$D/Настроить ИИ.command.new"; mv "$D/Настроить ИИ.command.new" "$D/Настроить ИИ.command"
+  else rm -f "$D/Настроить ИИ.command.new"; fi
+  grep -q '^GIGACHAT_AUTH_KEY=.' "$S/.env" || echo "🤖 Чтобы ИИ-помощник отвечал клиентам в чате, откройте «Настроить ИИ» в этой папке"
   # обновляю и этот файл — чтобы в следующий раз он знал про новые файлы
   if curl -fsSL -m 60 "$RAW/stroyhous-server/$REF/update.command" -o "$SELF.new" 2>/dev/null \
      && head -1 "$SELF.new" | grep -q '^#!/bin/zsh' && zsh -n "$SELF.new" 2>/dev/null; then

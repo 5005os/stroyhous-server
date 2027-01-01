@@ -62,6 +62,14 @@ async function initDb() {
       created_at timestamp NOT NULL DEFAULT now()
     )`);
     await pool.query('CREATE INDEX IF NOT EXISTS sessions_phone ON sessions (phone)');
+    // откуда заказ (сайт, чат с ИИ, админка) и пожелания клиента
+    try {
+      await pool.query("ALTER TABLE orders ADD COLUMN IF NOT EXISTS source text NOT NULL DEFAULT ''");
+      await pool.query("ALTER TABLE orders ADD COLUMN IF NOT EXISTS note text NOT NULL DEFAULT ''");
+    } catch (e) { console.error('Заказы: не добавились колонки source/note —', e.message); }
+    const oc = await pool.query("SELECT count(*)::int AS n FROM information_schema.columns WHERE table_name='orders' AND column_name IN ('source','note')");
+    ORDER_META = oc.rows[0].n === 2;
+    if (assistant) await assistant.init();
     cleanupChat();
   } catch (e) {
     console.error('База недоступна, повтор через 10 с —', e.message);
@@ -323,8 +331,41 @@ app.get('/api/orders', async (req, res) => {
   } catch (e) { console.error(e); res.status(500).json({ error: 'db' }); }
 });
 
-// новый заказ. Цены и сумму считает сервер по каталогу — с сайта берём
-// только какие товары и сколько.
+// новый заказ (с сайта, из чата с ИИ-помощником или из админки).
+// Цены и сумму считает сервер по каталогу — снаружи берём только какие товары и сколько.
+let ORDER_META = false;   // есть ли в таблице orders колонки source и note (их добавляет initDb)
+async function createOrder({ phone, items: rawItems, delivery: rawDelivery, address: rawAddress, name: rawName, comment, source }) {
+  const { cat } = await getCatalog();
+  const items = [];
+  for (const it of (Array.isArray(rawItems) ? rawItems : []).slice(0, 200)) {
+    const id = String((it && it.id) || '');
+    const p = cat.byId[cat.alias[id] || id];
+    const qty = Math.floor(Number(it && it.qty));
+    if (!p || !(qty >= 1 && qty <= 100000)) continue;
+    const same = items.find(x => x.id === p.id);
+    if (same) { same.qty += qty; continue; }
+    items.push({ id: p.id, name: p.name, price: p.price, qty, unit: p.unit, emoji: '📦' });
+  }
+  if (!items.length) return { error: 'В корзине нет товаров из каталога. Обновите страницу' };
+  const total = Math.round(items.reduce((s, i) => s + i.price * i.qty, 0) * 100) / 100;
+
+  const u = await pool.query('SELECT name FROM users WHERE phone=$1', [phone]);
+  const name = clean((u.rows[0] && u.rows[0].name) || rawName, 80);
+  const delivery = rawDelivery === 'Курьером' ? 'Курьером' : 'Самовывоз';
+  const address = delivery === 'Курьером' ? clean(rawAddress, 300) : '';
+  if (delivery === 'Курьером' && !address) return { error: 'Напишите адрес доставки' };
+
+  const cols = ['name', 'phone', 'items', 'total', 'delivery', 'address'];
+  const vals = [name, phone, JSON.stringify(items), total, delivery, address];
+  if (ORDER_META) { cols.push('source', 'note'); vals.push(clean(source, 20), clean(comment, 500)); }
+  const r = await pool.query(
+    `INSERT INTO orders (${cols.join(', ')}, status, status_order, paid, paid_cash)
+     VALUES (${vals.map((_, i) => '$' + (i + 1)).join(',')},'Новый',-1,false,false) RETURNING *`,
+    vals
+  );
+  return { order: r.rows[0] };
+}
+
 app.post('/api/orders', async (req, res) => {
   try {
     const who = await identify(req);
@@ -332,33 +373,12 @@ app.post('/api/orders', async (req, res) => {
     const phone = who.admin ? normPhone(req.body.phone) : who.phone;
     if (!phone) return res.status(400).json({ error: 'Нет телефона' });
     if (!who.admin && limited('ord:' + phone, 20, 3600e3)) return res.status(429).json(TOO_MANY);
-
-    const { cat } = await getCatalog();
-    const items = [];
-    for (const it of (Array.isArray(req.body.items) ? req.body.items : []).slice(0, 200)) {
-      const id = String((it && it.id) || '');
-      const p = cat.byId[cat.alias[id] || id];
-      const qty = Math.floor(Number(it && it.qty));
-      if (!p || !(qty >= 1 && qty <= 100000)) continue;
-      const same = items.find(x => x.id === p.id);
-      if (same) { same.qty += qty; continue; }
-      items.push({ id: p.id, name: p.name, price: p.price, qty, unit: p.unit, emoji: '📦' });
-    }
-    if (!items.length) return res.status(400).json({ error: 'В корзине нет товаров из каталога. Обновите страницу' });
-    const total = Math.round(items.reduce((s, i) => s + i.price * i.qty, 0) * 100) / 100;
-
-    const u = await pool.query('SELECT name FROM users WHERE phone=$1', [phone]);
-    const name = clean((u.rows[0] && u.rows[0].name) || req.body.name, 80);
-    const delivery = req.body.delivery === 'Курьером' ? 'Курьером' : 'Самовывоз';
-    const address = delivery === 'Курьером' ? clean(req.body.address, 300) : '';
-    if (delivery === 'Курьером' && !address) return res.status(400).json({ error: 'Напишите адрес доставки' });
-
-    const r = await pool.query(
-      `INSERT INTO orders (name, phone, items, total, delivery, address, status, status_order, paid, paid_cash)
-       VALUES ($1,$2,$3,$4,$5,$6,'Новый',-1,false,false) RETURNING *`,
-      [name, phone, JSON.stringify(items), total, delivery, address]
-    );
-    res.json(r.rows[0]);
+    const r = await createOrder({
+      phone, items: req.body.items, delivery: req.body.delivery, address: req.body.address,
+      name: req.body.name, comment: req.body.comment, source: who.admin ? 'admin' : 'site'
+    });
+    if (r.error) return res.status(400).json({ error: r.error });
+    res.json(r.order);
   } catch (e) { console.error(e); res.status(500).json({ error: 'db' }); }
 });
 
@@ -570,7 +590,16 @@ app.get('/api/pay/status/:orderId', async (req, res) => {
   } catch (e) { console.error(e); res.status(500).json({ error: 'server' }); }
 });
 
-// ===== ЧАТ клиент <-> админ =====
+// ===== ИИ-помощник в чате (GigaChat, см. ai.js) =====
+// Если файлов ИИ нет (старая установка) — сервер работает как раньше, без ИИ.
+let assistant = null;
+try {
+  const gigachat = require('./gigachat').createGigaChat();
+  assistant = require('./ai').createAssistant({ pool, getCatalog, Catalog, createOrder, gigachat });
+  assistant.register(app, { requireAdmin, identify, normPhone, NEED_LOGIN });
+} catch (e) { console.error('ИИ-помощник не загружен:', e.message); assistant = null; }
+
+// ===== ЧАТ клиент <-> админ (и ИИ-помощник) =====
 // клиент читает и пишет только в свой чат; писать «от менеджера» может только админка
 const IMAGE_RE = /^\/uploads\/[\w.-]+$/;
 app.get('/api/messages/:phone', async (req, res) => {
@@ -606,6 +635,7 @@ app.post('/api/messages', async (req, res) => {
       [phone, sender, text, image, name]
     );
     res.json(r.rows[0]);
+    if (assistant) assistant.onMessage(phone, sender);   // ИИ ответит клиенту; если написал менеджер — ИИ замолчит
   } catch (e) { console.error(e); res.status(500).json({ error: 'server' }); }
 });
 
@@ -617,6 +647,7 @@ app.get('/api/chats', requireAdmin, async (req, res) => {
       ORDER BY phone, created_at DESC
     `);
     const chats = r.rows.sort((a, b) => new Date(b.created_at) - new Date(a.created_at));
+    if (assistant) await assistant.decorateChats(chats).catch(e => console.error('ИИ-помощник:', e.message));
     res.json(chats);
   } catch (e) { console.error(e); res.status(500).json({ error: 'server' }); }
 });
