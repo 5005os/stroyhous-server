@@ -4,6 +4,7 @@
 # Старые файлы сохраняются в «код/резерв-ДАТА». Если новый сервер не запустится,
 # старый возвращается сам.
 D="$(cd "$(dirname "$0")" && pwd)"
+SELF="$D/${0:t}"
 S="$D/код/stroyhous-server"
 REF="${REF:-main}"
 RAW="${RAW:-https://raw.githubusercontent.com/5005os}"
@@ -47,7 +48,7 @@ site() {
   done
 }
 site StroyHous.ru index.html catalog-core.js logo.svg apple-touch-icon.png
-site SellerStroyHous.ru index.html logo.svg apple-touch-icon.png
+site SellerStroyHous.ru catalog-core.js index.html logo.svg apple-touch-icon.png
 
 run() {
   NO_OPEN=1 zsh "$D/2. Запустить.command" >/dev/null 2>&1
@@ -64,6 +65,11 @@ if run; then
   N=$(curl -s -m 20 "localhost:$P/api/catalog" | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{try{console.log(JSON.parse(s).length)}catch(e){console.log("?")}})')
   echo "Товаров в каталоге: $N"
   grep -a "Telegram" "$D/логи/server.log" | tail -1
+  # обновляю и этот файл — чтобы в следующий раз он знал про новые файлы
+  if curl -fsSL -m 60 "$RAW/stroyhous-server/$REF/update.command" -o "$SELF.new" 2>/dev/null \
+     && head -1 "$SELF.new" | grep -q '^#!/bin/zsh' && zsh -n "$SELF.new" 2>/dev/null; then
+    chmod +x "$SELF.new"; mv "$SELF.new" "$SELF"
+  else rm -f "$SELF.new"; fi
   bye "✔ Сервер обновлён и работает" 0
 fi
 

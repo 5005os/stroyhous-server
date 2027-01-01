@@ -293,11 +293,13 @@ app.get('/api/categories', async (req, res) => {
 
 app.put('/api/categories', requireAdmin, async (req, res) => {
   try {
-    const { list } = req.body;
+    // колонка list — jsonb: передаём JSON-строку (массив JS pg отправил бы в формате {..} и база его не примет)
+    const raw = Array.isArray(req.body.list) ? req.body.list : [];
+    const list = [...new Set(raw.map(c => String(c || '').replace(/[<>]/g, '').replace(/\s+/g, ' ').trim()).filter(Boolean))].slice(0, 2000);
     await pool.query(
-      `INSERT INTO categories (id, list) VALUES (1, $1)
-       ON CONFLICT (id) DO UPDATE SET list = $1`,
-      [list || []]
+      `INSERT INTO categories (id, list) VALUES (1, $1::jsonb)
+       ON CONFLICT (id) DO UPDATE SET list = $1::jsonb`,
+      [JSON.stringify(list)]
     );
     res.json({ ok: true });
   } catch (e) { console.error(e); res.status(500).json({ error: 'db' }); }
@@ -497,6 +499,10 @@ app.post('/api/pay/create', async (req, res) => {
     const order = r.rows[0];
     if (!who.admin && order.phone !== who.phone) return res.status(404).json({ error: 'Заказ не найден' });
     if (order.paid) return res.status(400).json({ error: 'Заказ уже оплачен' });
+    // платить можно только подтверждённый заказ с оплатой онлайн (не новый, не отменённый, не «при получении»)
+    if (order.status === 'Отменён' || Number(order.status_order) !== 0 || order.pay_type === 'cash' || order.paid_cash) {
+      return res.status(400).json({ error: 'Этот заказ сейчас нельзя оплатить онлайн' });
+    }
 
     // ключ идемпотентности — чтобы не создать платёж дважды
     const idemKey = crypto.randomBytes(16).toString('hex');
