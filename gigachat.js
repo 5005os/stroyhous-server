@@ -126,6 +126,28 @@ function request(url, { method = 'GET', headers = {}, body = null, timeoutMs = 6
   });
 }
 
+// очередь: к модели одновременно уходит не больше slots запросов, остальные ждут своей
+// очереди (но не дольше waitMs — тогда понятный отказ «занят другими чатами»)
+function makeQueue(slots, waitMs) {
+  let busy = 0;
+  const queue = [];
+  return {
+    slots,
+    take() {
+      if (busy < slots) { busy++; return Promise.resolve(); }
+      return new Promise((resolve, reject) => {
+        const w = { resolve, timer: setTimeout(() => {
+          const i = queue.indexOf(w); if (i >= 0) queue.splice(i, 1);
+          reject(new GigaError('ИИ-помощник занят другими чатами — попробуйте чуть позже', 429, 'busy'));
+        }, waitMs) };
+        queue.push(w);
+      });
+    },
+    free() { const w = queue.shift(); if (w) { clearTimeout(w.timer); w.resolve(); } else busy--; },
+    waiting: () => queue.length
+  };
+}
+
 function createGigaChat(opt) {
   opt = opt || {};
   const env = process.env;
@@ -143,21 +165,7 @@ function createGigaChat(opt) {
 
   // у физлиц Сбер отвечает на запросы по одному («в одном потоке»): остальные чаты ждут
   // своей очереди здесь, а не получают отказ. Платный доступ — GIGACHAT_CONCURRENCY=2…16.
-  const slots = Math.max(1, Math.min(16, Number(opt.concurrency || env.GIGACHAT_CONCURRENCY) || 1));
-  const queueWait = Number(opt.queueWaitMs) || 90000;
-  let busy = 0;
-  const queue = [];
-  function takeSlot() {
-    if (busy < slots) { busy++; return Promise.resolve(); }
-    return new Promise((resolve, reject) => {
-      const w = { resolve, timer: setTimeout(() => {
-        const i = queue.indexOf(w); if (i >= 0) queue.splice(i, 1);
-        reject(new GigaError('ИИ-помощник занят другими чатами — попробуйте чуть позже', 429, 'busy'));
-      }, queueWait) };
-      queue.push(w);
-    });
-  }
-  function freeSlot() { const w = queue.shift(); if (w) { clearTimeout(w.timer); w.resolve(); } else busy--; }
+  const q = makeQueue(Math.max(1, Math.min(16, Number(opt.concurrency || env.GIGACHAT_CONCURRENCY) || 1)), Number(opt.queueWaitMs) || 90000);
 
   async function getToken(force) {
     if (!cfg.key) throw new GigaError('GigaChat не подключён: нет ключа', 0, 'nokey');
@@ -192,7 +200,7 @@ function createGigaChat(opt) {
     let r = null, renewed = false;
     for (let attempt = 0; attempt < 3; attempt++) {
       const t = await getToken(false);
-      await takeSlot();
+      await q.take();
       let netErr = null;
       try {
         r = await request(cfg.baseUrl + path, {
@@ -202,7 +210,7 @@ function createGigaChat(opt) {
           timeoutMs
         });
       } catch (e) { netErr = e; }
-      finally { freeSlot(); }
+      finally { q.free(); }
       if (netErr) {
         if (attempt === 0) { await sleep(1500); continue; }
         throw fail(netErr instanceof GigaError ? netErr : new GigaError(netErr.message, 0, 'net'));
@@ -240,13 +248,14 @@ function createGigaChat(opt) {
   }
 
   return {
+    kind: 'gigachat', label: 'GigaChat', history: 30,
     configured: () => !!cfg.key,
     chat, listModels, getToken, state,
-    info: () => ({ scope: cfg.scope, models: cfg.models.slice(), slots, waiting: queue.length })
+    info: () => ({ provider: 'gigachat', scope: cfg.scope, models: cfg.models.slice(), slots: q.slots, waiting: q.waiting() })
   };
 }
 
-module.exports = { createGigaChat, cleanKey, SCOPES, SCOPE_NAME, GigaError };
+module.exports = { createGigaChat, makeQueue, cleanKey, SCOPES, SCOPE_NAME, GigaError };
 
 // ---------- проверка ключа для «Настроить ИИ» ----------
 // node gigachat.js check   — ключ приходит через stdin (в списке процессов его не видно).

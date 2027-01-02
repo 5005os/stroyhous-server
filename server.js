@@ -16,7 +16,27 @@ const Catalog = require('./catalog-core');
 
 const app = express();
 app.set('trust proxy', 'loopback');   // настоящий IP клиента приходит от Caddy
-app.use(cors());
+app.disable('x-powered-by');
+// доступ к API — только с наших сайтов (и с локальной разработки); остальным браузер запретит
+const ALLOW_ORIGIN = (process.env.CORS_ORIGINS ||
+  'https://stroyhous.ru,https://www.stroyhous.ru,https://sellerstroyhous.ru,https://www.sellerstroyhous.ru')
+  .split(',').map(s => s.trim()).filter(Boolean);
+app.use(cors({
+  origin(origin, cb) {
+    if (!origin || ALLOW_ORIGIN.includes(origin) || /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(origin)) return cb(null, true);
+    cb(null, false);   // не наш сайт — без заголовка CORS, браузер не пустит (это не блокировка обычных запросов)
+  }
+}));
+// заголовки безопасности (на случай, если кто-то откроет API как страницу или во фрейме)
+app.use((req, res, next) => {
+  res.set('X-Content-Type-Options', 'nosniff');
+  res.set('X-Frame-Options', 'DENY');
+  res.set('Referrer-Policy', 'no-referrer');
+  res.set('Cross-Origin-Resource-Policy', 'cross-origin');   // фото из чата грузятся и на sellerstroyhous.ru
+  if (req.secure || (req.get('x-forwarded-proto') || '').split(',')[0] === 'https')
+    res.set('Strict-Transport-Security', 'max-age=15552000; includeSubDomains');
+  next();
+});
 app.use(express.json({ limit: '10mb' }));
 
 // большие ответы (список товаров) сжимаем — в 5–10 раз меньше трафика
@@ -124,6 +144,11 @@ const clean = (s, max) => String(s == null ? '' : s).replace(/[<>]/g, '').trim()
 
 // простое ограничение частоты запросов: не больше max за windowMs
 const hits = new Map();
+// За Cloudflare настоящий IP приходит в CF-Connecting-IP; за Caddy — в req.ip. Берём лучший.
+function clientIp(req) {
+  const cf = String(req.get('cf-connecting-ip') || '').trim();
+  return cf || req.ip || 'unknown';
+}
 function limited(key, max, windowMs) {
   const now = Date.now();
   let h = hits.get(key);
@@ -423,7 +448,7 @@ app.get('/api/tg-bot', (req, res) => {
 // это и есть способ восстановить доступ, если пароль забыт
 app.post('/api/register', async (req, res) => {
   try {
-    if (limited('reg:' + req.ip, 30, 3600e3)) return res.status(429).json(TOO_MANY);
+    if (limited('reg:' + clientIp(req), 30, 3600e3)) return res.status(429).json(TOO_MANY);
     const phone = normPhone(req.body.phone);
     const name = clean(req.body.name, 80);
     const password = String(req.body.password || '');
@@ -450,7 +475,7 @@ app.post('/api/register', async (req, res) => {
 app.post('/api/login', async (req, res) => {
   try {
     const phone = normPhone(req.body.phone);
-    if (limited('login:' + req.ip, 30, 900e3) || limited('login:' + phone, 10, 900e3)) return res.status(429).json(TOO_MANY);
+    if (limited('login:' + clientIp(req), 30, 900e3) || limited('login:' + phone, 10, 900e3)) return res.status(429).json(TOO_MANY);
     const r = await pool.query('SELECT phone, name, password FROM users WHERE phone=$1', [phone]);
     if (!r.rows.length) return res.status(404).json({ error: 'Номер не зарегистрирован' });
     const ok = await bcrypt.compare(String(req.body.password || ''), r.rows[0].password);
@@ -594,8 +619,10 @@ app.get('/api/pay/status/:orderId', async (req, res) => {
 // Если файлов ИИ нет (старая установка) — сервер работает как раньше, без ИИ.
 let assistant = null;
 try {
-  const gigachat = require('./gigachat').createGigaChat();
-  assistant = require('./ai').createAssistant({ pool, getCatalog, Catalog, createOrder, gigachat });
+  // своя модель (Ollama на этом Mac) — если выбрана в «Настроить ИИ»; иначе GigaChat по ключу
+  const P = String(process.env.AI_PROVIDER || '').toLowerCase();
+  const llm = P === 'local' || (!P && process.env.LOCAL_LLM_MODEL) ? require('./llm-local').createLocalLLM() : require('./gigachat').createGigaChat();
+  assistant = require('./ai').createAssistant({ pool, getCatalog, Catalog, createOrder, gigachat: llm });
   assistant.register(app, { requireAdmin, identify, normPhone, NEED_LOGIN });
 } catch (e) { console.error('ИИ-помощник не загружен:', e.message); assistant = null; }
 
