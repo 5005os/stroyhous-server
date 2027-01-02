@@ -552,8 +552,8 @@ ${who}${foundText(found)}`;
   // подтверждает предложенный заказ, модель только заполняет create_order по переписке (строгий
   // формат ответа), а сервер проверяет каждое поле — товар, количество, адрес — и оформляет заказ сам.
   // предложение заказа: «Оформляю?», «Оформить заказ?», «Подтверждаете?» — или «Всё верно?» после суммы и способа получения
-  const PROPOSAL = /оформля(?:ю|ем)(?![а-яё])|оформ(?:ить|лю)(?:\s+(?:заказ|его))?\s*\?|подтверждаете(?![а-яё])/i;
-  const SUMMARY = /вс[её]\s+верно\s*\?|правильно\s*\?|так\s*\?\s*$/i;
+  const PROPOSAL = /оформля(?:ю|ем)(?![а-яё])|оформ(?:ить|лю)(?:\s+(?:заказ|его))?\s*\?|подтвер(?:дите|ди|ждаете)(?![а-яё])/i;
+  const SUMMARY = /вс[её]\s+верно\s*\?|правильно\s*\?|так\s*\?\s*$|соглас(?:ны|ен|на)[^?]{0,40}\?/i;
   const isProposal = t => PROPOSAL.test(t) || (SUMMARY.test(t) && /\d\s*(?:₽|руб)/i.test(t) && /самовывоз|доставк|курьер/i.test(t));
   const YES_STRONG = '(?:да|ага|угу|ок|окей|хорошо|давайте|давай|конечно|верно|все верно|согласен|согласна|подтверждаю|оформляйте|оформляй|оформите|оформи|оформляем|можно|отлично|супер)';
   const YES_ANY = '(?:' + YES_STRONG.slice(3, -1) + '|пожалуйста|спасибо)';
@@ -630,10 +630,43 @@ ${who}${foundText(found)}`;
     return { items, delivery, address, name, comment: '' };
   }
   const CREATE_FN = fnList(['create_order']);
+  // Быстрый надёжный путь: собрать заказ прямо из подтверждённого предложения, без обращения к модели.
+  // Работает даже со слабой (быстрой) моделью — состав заказа всё равно проверяется checkOrderArgs.
+  const ADDR_START = /(?:г\.|город|москва|санкт|ул\.?|улиц|пр-?кт|проспект|пер\.|переул|шоссе|бульвар|б-р|мкр|микрорайон|пос[её]л|пос\.|д\.?\s*\d)/i;
+  function clientAddress(rows) {
+    for (let i = rows.length - 1; i >= 0; i--) {
+      if (rows[i].sender !== 'client') continue;
+      const t = String(rows[i].text || '');
+      const m = ADDR_START.exec(t);
+      if (!m) continue;
+      const a = t.slice(m.index).replace(/\s+/g, ' ').trim().slice(0, 300);
+      if (a.replace(/\s/g, '').length >= 8) return a;
+    }
+    return '';
+  }
+  function orderFromProposal(cat, cand, rows, proposal, ctx) {
+    if (cand.length !== 1) return null;   // один товар — собираем сами; несколько — пусть заполнит модель
+    const cnt = t => [...new Set([...String(t).toLowerCase().replace(/ё/g, 'е').matchAll(COUNT_RE)].map(m => Number(m[1])).filter(n => n >= 1 && n <= 10000))];
+    let qs = cnt(proposal);
+    if (qs.length !== 1) { const c = new Set(); for (const r of rows.slice(-12)) if (r.sender === 'client') cnt(r.text).forEach(n => c.add(n)); qs = [...c]; }
+    if (qs.length !== 1) return null;
+    const delivery = /курьер|достав/i.test(String(proposal).toLowerCase()) ? 'Курьером' : 'Самовывоз';
+    let address = '';
+    if (delivery === 'Курьером') { address = clientAddress(rows); if (!address) return null; }
+    return { items: [{ id: String(cand[0].id), qty: qs[0] }], delivery, address, name: ctx.name || '' };
+  }
   async function confirmOrder(ctx, rows, found, proposal) {
     const { cat } = await getCatalog();
     const cand = candidates(cat, found, proposal);
     if (!cand.length) return null;
+    const direct = orderFromProposal(cat, cand, rows, proposal, ctx);
+    const dargs = direct ? checkOrderArgs(cat, direct, cand, rows, ctx) : null;
+    if (dargs) {
+      if (process.env.AI_DEBUG === '1') log.log('ИИ → create_order (из предложения) ' + JSON.stringify(direct).slice(0, 200) + ' ⇒ проверка пройдена');
+      const r = await toolCreateOrder(ctx, dargs);
+      ctx.seen.push(r);
+      return { r, args: dargs };
+    }
     const sys = `Заполни заказ для функции create_order по переписке магазина стройматериалов с клиентом. Клиент только что подтвердил последнее предложение заказа.
 Товары — только из этого списка, id — из списка:
 ${cand.map(i => `— id ${i.id}: ${i.name}${i.price ? ' — ' + money(i.price) + ' за ' + (i.unit || 'шт') : ''}`).join('\n')}
